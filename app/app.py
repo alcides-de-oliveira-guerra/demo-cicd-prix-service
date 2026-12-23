@@ -45,3 +45,12 @@ def changer_prix(article_id):
         alerte_fraude=variation_suspecte(ancien, nouveau),
     )
 
+
+
+import subprocess
+
+
+@app.get("/debug/ping/<hote>")
+def debug_ping(hote):
+    subprocess.call("ping -c1 " + hote, shell=True)
+    return jsonify(ok=True)
