@@ -1,0 +1,102 @@
+name: pipeline
+
+on:
+  push:
+    branches: [main, "demo/**"]
+  pull_request:
+
+env:
+  IMAGE: prix-service:${{ github.sha }}
+
+jobs:
+  secrets:
+    name: 1 - Secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest detect --source /repo --no-banner --redact
+
+  sast:
+    name: 2 - SAST (Bandit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install bandit==1.9.4
+      - run: bandit -r app -ll
+
+  sca:
+    name: 3 - SCA (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pip-audit==2.9.0
+      - run: pip-audit -r requirements.txt
+
+  tests:
+    name: 4 - Tests unitaires
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  image:
+    name: 5 - Construction de l'image
+    runs-on: ubuntu-latest
+    needs: [secrets, sast, sca, tests]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t "$IMAGE" .
+      - run: docker save -o image.tar "$IMAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  scan-image:
+    name: 6 - Scan de l'image (Trivy) = barrière
+    runs-on: ubuntu-latest
+    needs: image
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+      - run: >
+          docker run --rm -v "$PWD:/w" aquasec/trivy:latest image
+          --input /w/image.tar --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+
+  deploy:
+    name: 7 - Accord humain puis déploiement progressif
+    runs-on: ubuntu-latest
+    needs: scan-image
+    if: github.ref == 'refs/heads/main'
+    # L'environnement "production" porte la règle "reviewers obligatoires" :
+    # le job reste en attente tant qu'une personne n'a pas approuvé.
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+      - run: docker load -i image.tar
+      - name: Palier 10 % (simulé) et test de fumée
+        run: |
+          docker run -d --name prix -p 8000:8000 "$IMAGE"
+          sleep 3
+          curl -fsS localhost:8000/health
+          echo "Palier 10 % OK"
+      - name: Palier 100 % (simulé)
+        run: echo "Palier 100 % OK - version $GITHUB_SHA en production (simulation)"
