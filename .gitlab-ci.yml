@@ -1,0 +1,91 @@
+stages: [controle, image, barriere, accord, deploiement]
+
+variables:
+  IMAGE: prix-service:$CI_COMMIT_SHORT_SHA
+  GIT_DEPTH: "0"
+
+default:
+  image: python:3.13-slim
+
+secrets:
+  stage: controle
+  image:
+    name: zricethezav/gitleaks:latest
+    entrypoint: [""]
+  script:
+    - gitleaks detect --source . --no-banner --redact
+
+sast:
+  stage: controle
+  cache:
+    paths: [.cache/pip]
+  variables:
+    PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
+  script:
+    - pip install bandit==1.9.4
+    - bandit -r app -ll
+
+sca:
+  stage: controle
+  script:
+    - pip install pip-audit==2.9.0
+    - pip-audit -r requirements.txt
+
+tests:
+  stage: controle
+  script:
+    - pip install -r requirements-dev.txt
+    - pytest -q
+
+build-image:
+  stage: image
+  image: docker:27
+  services: [docker:27-dind]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - docker build -t "$IMAGE" .
+    - docker save -o image.tar "$IMAGE"
+  artifacts:
+    paths: [image.tar]
+    expire_in: 1 day
+
+scan-image:
+  stage: barriere
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  needs: [build-image]
+  script:
+    - trivy image --input image.tar --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+
+# Accord humain : le pipeline s'arrête ici jusqu'à un clic sur "Play".
+# (L'approbation formelle sur environnement protégé exige l'offre Premium.)
+accord-production:
+  stage: accord
+  needs: [scan-image]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  when: manual
+  allow_failure: false
+  script:
+    - echo "Version $CI_COMMIT_SHORT_SHA approuvée par $GITLAB_USER_LOGIN"
+
+deploiement:
+  stage: deploiement
+  image: docker:27
+  services: [docker:27-dind]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  needs: [accord-production, build-image]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  environment: production
+  script:
+    - apk add --no-cache curl
+    - docker load -i image.tar
+    - docker run -d --name prix "$IMAGE"
+    - sleep 3
+    - docker exec prix python -c "import urllib.request;print(urllib.request.urlopen('http://localhost:8000/health').read())"
+    - echo "Palier 10 % OK (simulé)"
+    - echo "Palier 100 % OK - version $CI_COMMIT_SHORT_SHA en production (simulation)"
